@@ -1,0 +1,18 @@
+# Build output
+bin/
+obj/
+
+# Visual Studio per-user state
+.vs/
+*.user
+*.suo
+
+# NuGet packages (restored on build)
+packages/
+
+# Deploy: publish output and third-party installers are not kept in git
+Deploy/TamaCOMAddin.vsto
+Deploy/Application Files/
+Deploy/setup.exe
+Deploy/prereq/*.exe
+Deploy/addin/

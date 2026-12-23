@@ -1,0 +1,12 @@
+﻿<?xml version='1.0' encoding='utf-8'?>
+<SettingsFile xmlns="http://schemas.microsoft.com/VisualStudio/2004/01/settings" CurrentProfile="(Default)" GeneratedClassNamespace="" GeneratedClassName="MySettings" UseMySettingsClassName="true">
+  <Profiles />
+  <Settings>
+    <Setting Name="TenThuKy" Type="System.String" Scope="User">
+      <Value Profile="(Default)">(TK)</Value>
+    </Setting>
+    <Setting Name="TenThuKy_Font" Type="System.Drawing.Font" Scope="User">
+      <Value Profile="(Default)">Times New Roman, 12pt</Value>
+    </Setting>
+  </Settings>
+</SettingsFile>

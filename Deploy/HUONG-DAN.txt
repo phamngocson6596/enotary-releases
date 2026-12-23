@@ -1,0 +1,10 @@
+﻿E-NOTARY – ADD-IN CÔNG CHỨNG CHO WORD
+
+Cài đặt:   bấm đúp CaiDat.cmd, rồi mở Word (tab E-Notary).
+Cập nhật:  tắt Word, chạy CaiDat.cmd của bản mới. Không cần gỡ bản cũ.
+Gỡ bỏ:     chạy GoCaiDat.cmd.
+
+Máy báo thiếu .NET Framework 4 hoặc VSTO Runtime: dùng bản "kem-NET-VSTO",
+bấm chuột phải CaiDat.cmd, chọn Run as administrator.
+
+Hướng dẫn đầy đủ: https://github.com/phamngocson6596/enotary-releases

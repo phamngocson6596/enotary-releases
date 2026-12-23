@@ -1,0 +1,251 @@
+name: Build bo cai
+
+on:
+  push:
+    paths-ignore:
+      - '**.md'
+  # Nut "Run workflow" trong tab Actions (chi hien khi workflow nam tren nhanh mac dinh main).
+  workflow_dispatch:
+    inputs:
+      phat_hanh:
+        description: 'Phat hanh cho moi nguoi (cac may se nhan thong bao cap nhat)'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write   # de dua file zip len Releases
+
+env:
+  # Kho cong khai chua ban phat hanh va latest.json (add-in doc de bao ban moi).
+  # Workflow chay ngay trong kho nay thi phat hanh bang token san co, khong can RELEASES_TOKEN.
+  RELEASES_REPO: ${{ vars.RELEASES_REPO || 'phamngocson6596/enotary-releases' }}
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      # So phien ban = <goc>.<so lan build>. Goc lay tu tag v1.3.0 neu dang phat hanh,
+      # khong thi lay tu tieu de "## 1.3.0" dau tien trong Deploy/THAY-DOI.md.
+      - name: So phien ban
+        shell: pwsh
+        run: |
+          $goc = '1.2.0'
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -match '^v(\d+\.\d+\.\d+)$') {
+            $goc = $Matches[1]
+          } else {
+            $m = Select-String -Path 'Deploy\THAY-DOI.md' -Pattern '^## (\d+\.\d+\.\d+)' | Select-Object -First 1
+            if ($m) { $goc = $m.Matches[0].Groups[1].Value }
+          }
+          "VERSION=$goc.$env:GITHUB_RUN_NUMBER" >> $env:GITHUB_ENV
+          Write-Host "Phien ban: $goc.$env:GITHUB_RUN_NUMBER"
+
+      - uses: microsoft/setup-msbuild@v2
+
+      # VSTO can workload "Office/SharePoint development" cua Visual Studio.
+      - name: Kiem tra cong cu Office cua Visual Studio
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -property installationPath
+          $targets = Join-Path $vs 'MSBuild\Microsoft\VisualStudio\v17.0\OfficeTools\Microsoft.VisualStudio.Tools.Office.targets'
+          if (Test-Path $targets) { Write-Host "Co san: $targets"; exit 0 }
+          Write-Host "Chua co workload Office, dang cai..."
+          $installer = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vs_installer.exe"
+          $p = Start-Process -Wait -PassThru -FilePath $installer -ArgumentList @(
+            'modify', '--installPath', "`"$vs`"",
+            '--add', 'Microsoft.VisualStudio.Workload.Office', '--includeRecommended',
+            '--quiet', '--norestart', '--nocache')
+          if ($p.ExitCode -notin 0, 3010) { throw "vs_installer tra ve $($p.ExitCode)" }
+          if (-not (Test-Path $targets)) { throw "Cai workload xong van khong thay $targets" }
+
+      - name: Restore NuGet
+        run: msbuild Project2.sln -t:Restore -p:RestorePackagesConfig=true -v:minimal
+
+      # Ky manifest ClickOnce. Co secret SIGNING_PFX_BASE64 (+ SIGNING_PFX_PASSWORD) thi dung
+      # chung chi do; khong co thi tao chung chi tam cho ban build thu.
+      - name: Chung chi ky
+        shell: pwsh
+        env:
+          PFX_BASE64: ${{ secrets.SIGNING_PFX_BASE64 }}
+          PFX_PASSWORD: ${{ secrets.SIGNING_PFX_PASSWORD }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:PFX_BASE64) {
+            $pfx = Join-Path $env:RUNNER_TEMP 'sign.pfx'
+            [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:PFX_BASE64))
+            $pw = if ($env:PFX_PASSWORD) { ConvertTo-SecureString $env:PFX_PASSWORD -AsPlainText -Force } else { New-Object Security.SecureString }
+            $cert = Import-PfxCertificate -FilePath $pfx -CertStoreLocation Cert:\CurrentUser\My -Password $pw -Exportable
+            Remove-Item $pfx
+            Write-Host "Dung chung chi tu secret: $($cert.Subject)"
+          } else {
+            $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=E-Notary (ban build thu)' `
+              -CertStoreLocation Cert:\CurrentUser\My -KeyExportPolicy Exportable -KeySpec Signature `
+              -KeyAlgorithm RSA -KeyLength 2048 -HashAlgorithm sha256 `
+              -Provider 'Microsoft Enhanced RSA and AES Cryptographic Provider' -NotAfter (Get-Date).AddYears(5)
+            Write-Host "::warning::Chua co secret SIGNING_PFX_BASE64, ky bang chung chi tam (cai de len ban cu thi phai go ban cu truoc)."
+          }
+          "CERT_THUMBPRINT=$($cert.Thumbprint)" >> $env:GITHUB_ENV
+
+      # Dong dau phien ban vao DLL (hien trong About va trong gop y) va gan URL may chu gop y
+      # tu bien FEEDBACK_URL cua repo (Settings > Secrets and variables > Actions > Variables).
+      - name: Phien ban va may chu gop y
+        shell: pwsh
+        env:
+          FEEDBACK_URL: ${{ vars.FEEDBACK_URL }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $utf8Bom = [Text.UTF8Encoding]::new($true)
+          $f = Resolve-Path 'Project2\My Project\AssemblyInfo.vb'
+          $t = [IO.File]::ReadAllText($f) -replace 'Assembly(File)?Version\("1\.0\.0\.0"\)', ('Assembly$1Version("' + $env:VERSION + '")')
+          [IO.File]::WriteAllText($f, $t, $utf8Bom)
+          if ($env:FEEDBACK_URL -match '^https://') {
+            $g = Resolve-Path 'Project2\GopY.vb'
+            [IO.File]::WriteAllText($g, [IO.File]::ReadAllText($g).Replace('__FEEDBACK_URL__', $env:FEEDBACK_URL.Trim()), $utf8Bom)
+            Write-Host 'Da gan may chu gop y.'
+          } else {
+            Write-Host '::warning::Chua co bien FEEDBACK_URL: nut Gop y se luu gop y tren may (xem Deploy/gop-y/README.md).'
+          }
+          if ($env:RELEASES_REPO -match '^[\w.-]+/[\w.-]+$') {
+            $c = Resolve-Path 'Project2\CapNhat.vb'
+            [IO.File]::WriteAllText($c, [IO.File]::ReadAllText($c).Replace('__RELEASES_REPO__', $env:RELEASES_REPO), $utf8Bom)
+            Write-Host "Kiem tra ban moi tu kho $env:RELEASES_REPO."
+          } else {
+            Write-Host '::warning::Chua co bien RELEASES_REPO: add-in se khong kiem tra ban moi (xem Deploy/README.md).'
+          }
+
+      - name: Build
+        run: >-
+          msbuild Project2\Project2.vbproj -t:Build -v:minimal
+          -p:Configuration=Release -p:Platform=AnyCPU
+          -p:ApplicationVersion=${{ env.VERSION }}
+          -p:ManifestCertificateThumbprint=${{ env.CERT_THUMBPRINT }}
+          -p:ManifestKeyFile=
+
+      - name: Tai bo cai phu tu Microsoft
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force package\prereq | Out-Null
+          $files = [ordered]@{
+            'vstor_redist.exe'            = 'https://download.microsoft.com/download/8/6/4/8641e164-7796-4b34-81c7-30d24a5bd533/vstor_redist.exe'
+            'dotNetFx40_Full_x86_x64.exe' = 'https://download.microsoft.com/download/9/5/A/95A9616B-7A37-4AF6-BC36-D6EA96C8DAAE/dotNetFx40_Full_x86_x64.exe'
+          }
+          foreach ($name in $files.Keys) {
+            $out = Join-Path 'package\prereq' $name
+            Invoke-WebRequest -Uri $files[$name] -OutFile $out -UseBasicParsing
+            $sig = Get-AuthenticodeSignature $out
+            Write-Host "$name : $($sig.Status) - $($sig.SignerCertificate.Subject)"
+            if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'O=Microsoft Corporation') {
+              throw "Chu ky so cua $name khong hop le"
+            }
+          }
+
+      # Goi add-in theo kieu "vstolocal": CaiDat.cmd chep thu muc addin\ vao may roi dang ky
+      # voi Word bang registry, khong dung ClickOnce/VSTOInstaller.
+      - name: Dong goi
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $out = 'Project2\bin\Release'
+          New-Item -ItemType Directory -Force package\addin | Out-Null
+          Copy-Item Deploy\CaiDat.cmd, Deploy\GoCaiDat.cmd, Deploy\HUONG-DAN.txt package\
+          # Cac file ma manifest yeu cau, cong voi chinh hai file manifest.
+          [xml]$app = Get-Content "$out\TamaCOMAddin.dll.manifest" -Raw
+          $files = @('TamaCOMAddin.vsto', 'TamaCOMAddin.dll.manifest')
+          $files += $app.GetElementsByTagName('dependentAssembly') |
+            Where-Object { $_.dependencyType -eq 'install' } | ForEach-Object { $_.codebase }
+          $files += $app.GetElementsByTagName('file') | ForEach-Object { $_.name }
+          foreach ($f in $files | Sort-Object -Unique) { Copy-Item (Join-Path $out $f) package\addin\ }
+          # Khoa cong khai cua chung chi ky, de CaiDat.cmd dua add-in vao danh sach tin cay cua VSTO.
+          $vsto = Get-Content "$out\TamaCOMAddin.vsto" -Raw
+          $m = [regex]::Match($vsto, '<RSAKeyValue>.*?</RSAKeyValue>', 'Singleline')
+          if (-not $m.Success) { throw 'Khong thay RSAKeyValue trong TamaCOMAddin.vsto' }
+          [IO.File]::WriteAllText("$PWD\package\addin\publickey.txt", ($m.Value -replace '\s', ''))
+          Get-ChildItem package -Recurse | Select-Object -ExpandProperty FullName
+
+      # Ban nhe: chi add-in + script. Ban day du: kem bo cai .NET 4.0 va VSTO Runtime (~90 MB)
+      # cho may ghost thieu hai thu nay.
+      - name: Nen zip
+        shell: pwsh
+        run: |
+          Compress-Archive -Path package\* -DestinationPath "E-Notary-$env:VERSION-kem-NET-VSTO.zip"
+          Copy-Item package light -Recurse
+          Remove-Item light\prereq -Recurse
+          Compress-Archive -Path light\* -DestinationPath "E-Notary-$env:VERSION.zip"
+
+      # Kho cong khai: ban build thu de o Artifacts (repo public khong tinh dung luong), khong
+      # tao ban "build thu" tren trang Releases ma moi nguoi dang tai.
+      - name: Ban build thu (Artifacts)
+        if: github.repository == env.RELEASES_REPO
+        uses: actions/upload-artifact@v4
+        with:
+          name: E-Notary-${{ env.VERSION }}
+          path: E-Notary-${{ env.VERSION }}.zip
+          retention-days: 7
+
+      # Kho private: ban build thu tren Releases cua chinh no (artifact tinh vao han muc).
+      - name: Dua len Releases
+        if: github.repository != env.RELEASES_REPO
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $light = "E-Notary-$env:VERSION.zip"
+          $full = "E-Notary-$env:VERSION-kem-NET-VSTO.zip"
+          $tag = 'ban-build-moi-nhat'
+          gh release delete $tag --cleanup-tag --yes 2>$null
+          $notes = @"
+          Bản build thử $env:VERSION, nhánh ``$env:GITHUB_REF_NAME``, commit $($env:GITHUB_SHA.Substring(0,7)).
+
+          **Tải file nào?**
+          - ``$light`` (khoảng 1 MB): dùng cho hầu hết các máy.
+          - ``$full`` (khoảng 90 MB): kèm bộ cài .NET Framework 4.0 và VSTO Runtime, chỉ cần khi bản nhẹ báo máy thiếu một trong hai thứ này (hay gặp ở Windows ghost).
+
+          **Cài đặt**
+          1. Giải nén ra một thư mục.
+          2. Bấm đúp ``CaiDat.cmd``. Nếu báo cần quyền Administrator: chuột phải, chọn Run as administrator.
+          3. Mở Word, tab E-Notary hiện trên ribbon.
+
+          Cài bản mới hơn: chạy ``CaiDat.cmd`` của bản mới, không cần gỡ bản trước. Máy còn bản cài bằng ``setup.exe`` cũ thì ``CaiDat.cmd`` sẽ nhắc gỡ bản đó trước.
+          "@
+          gh release create $tag $light $full --target $env:GITHUB_SHA --prerelease --title "E-Notary $env:VERSION (bản build thử)" --notes $notes
+
+      # Phat hanh cho moi nguoi: khi push tag v1.3.0..., hoac bam "Run workflow" va tick "Phat hanh".
+      # Tao ban phat hanh trong RELEASES_REPO, kem latest.json. Chay ngay trong kho do thi dung
+      # token san co; chay tu kho khac thi can secret RELEASES_TOKEN (ghi duoc vao kho do).
+      - name: Phat hanh cong khai
+        if: github.ref_type == 'tag' || (github.event_name == 'workflow_dispatch' && inputs.phat_hanh)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.repository == env.RELEASES_REPO && github.token || secrets.RELEASES_TOKEN }}
+          CUNG_KHO: ${{ github.repository == env.RELEASES_REPO }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not $env:GH_TOKEN) {
+            Write-Host "::warning::Chua co secret RELEASES_TOKEN de ghi vao $env:RELEASES_REPO, bo qua phat hanh."
+            exit 0
+          }
+          $tag = "v$env:VERSION"
+          $light = "E-Notary-$env:VERSION.zip"
+          $full = "E-Notary-$env:VERSION-kem-NET-VSTO.zip"
+          $goc = "https://github.com/$env:RELEASES_REPO/releases"
+          # Ghi chu = noi dung muc "## ..." dau tien trong THAY-DOI.md
+          $thayDoi = [IO.File]::ReadAllText((Resolve-Path 'Deploy\THAY-DOI.md')) -replace "`r", ''
+          $m = [regex]::Match($thayDoi, '(?ms)^## [^\n]*\n(.*?)(?=^## |\z)')
+          $ghiChu = if ($m.Success) { $m.Groups[1].Value.Trim() } else { '' }
+          $thongTin = [ordered]@{
+            phienBan = $env:VERSION
+            ngay     = (Get-Date).ToString('dd/MM/yyyy')
+            taiVe    = "$goc/download/$tag/$light"
+            taiDayDu = "$goc/download/$tag/$full"
+            trang    = "$goc/tag/$tag"
+            ghiChu   = $ghiChu
+          }
+          [IO.File]::WriteAllText("$PWD\latest.json", ($thongTin | ConvertTo-Json), [Text.UTF8Encoding]::new($false))
+          Get-Content latest.json
+          $ghiChuTrang = $ghiChu + "`n`n**Cài đặt:** tải ``$light``, giải nén, chạy ``CaiDat.cmd``. Máy chưa có .NET Framework 4 hoặc VSTO Runtime thì tải ``$full``."
+          $dich = if ($env:CUNG_KHO -eq 'true') { @('--target', $env:GITHUB_SHA) } else { @() }
+          gh release create $tag $light $full latest.json --repo $env:RELEASES_REPO @dich --title "E-Notary $env:VERSION" --notes $ghiChuTrang --latest
